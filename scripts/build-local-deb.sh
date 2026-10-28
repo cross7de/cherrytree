@@ -4,69 +4,151 @@
 set -euo pipefail
 
 usage() {
-    cat <<'EOF'
-Verwendung:
-  ./scripts/build-local-deb.sh [DEBIAN-REVISION]
+    cat <<'HELP'
+CherryTree (lokaler Fork): Debian-Paket erstellen
 
-Erstellt ein Debian-Paket des lokalen CherryTree-Forks.
-Standardrevision: 2+ctproj1
+Aufruf (im Repository oder von einem beliebigen Verzeichnis):
+  ./scripts/build-local-deb.sh
 
-Beispiel:
-  ./scripts/build-local-deb.sh 2+ctproj1
+Das Skript:
+  - prüft den Quellstand und liest die Paketbasis aus debian/changelog,
+  - baut den lokalen CherryTree-Fork,
+  - wählt automatisch die nächste noch freie lokale Paketrevision,
+  - erzeugt build/cherrytree-local.deb und ein versioniertes Paket,
+  - prüft die erzeugte Paketversion und zeigt die nächsten Schritte.
 
-Die Programmversion bleibt bei CherryTree (z. B. 1.7.2).
-Nur die Debian-Paketrevision wird angepasst.
-Dieses Skript installiert nichts.
-EOF
+Kein manuelles Eintragen von Versions- oder Revisionsnummern nötig.
+Es installiert nichts und aktualisiert auch nicht selbst den Git-Branch.
+
+Beim nächsten CherryTree-Release: ZUERST README.project-cli.md lesen,
+Abschnitt "CherryTree aktualisieren – hier anfangen".
+HELP
+}
+
+die() {
+    printf 'FEHLER: %s\n' "$*" >&2
+    exit 1
 }
 
 require_tools() {
-    for name in cpack dpkg-deb dpkg-query dpkg; do
-        command -v "$name" >/dev/null || { echo "Fehlendes Programm: $name" >&2; exit 1; }
+    local name
+    for name in git dpkg-parsechangelog dpkg dpkg-deb dpkg-query cpack sha256sum cp; do
+        command -v "$name" >/dev/null 2>&1 || die "Programm '$name' fehlt. Bitte installieren und erneut starten."
     done
 }
 
-build_package() {
-    cd "$repo"
-    ./build.sh rel notest
-    ( cd build && cpack -G DEB -D "CPACK_DEBIAN_PACKAGE_RELEASE=${revision}" )
+check_source() {
+    repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    [[ -f "$repo/build.sh" && -f "$repo/CMakeLists.txt" && -f "$repo/debian/changelog" ]] \
+        || die "Kein vollständiges CherryTree-Quellrepository bei $repo gefunden."
+
+    local branch
+    branch="$(git -C "$repo" branch --show-current)"
+    [[ "$branch" == 'local/project-cli' ]] \
+        || die "Aktiver Branch ist '${branch:-DETACHED}', erwartet 'local/project-cli'. Bitte Branch prüfen."
+
+    base_version="$(cd "$repo" && dpkg-parsechangelog -SVersion)"
+    [[ "$base_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]] \
+        || die "Unerwartete Debian-Basisversion '$base_version' in debian/changelog. Bitte manuell prüfen."
+    upstream_version="${base_version%-*}"
+    debian_revision="${base_version##*-}"
+    arch="$(dpkg --print-architecture)"
+
+    if ! git -C "$repo" rev-parse -q --verify "refs/tags/v${upstream_version}" >/dev/null; then
+        die "Tag v${upstream_version} fehlt. Bitte zuerst 'git fetch upstream --tags' ausführen."
+    fi
+    git -C "$repo" merge-base --is-ancestor "v${upstream_version}" HEAD \
+        || die "Branch enthält v${upstream_version} nicht. Bitte zuerst laut README auf das Release umstellen."
+
+    if [[ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]]; then
+        printf 'HINWEIS: Nicht committete Änderungen werden mitgebaut.\n' >&2
+    fi
+    printf 'CherryTree: %s | Debian-Basis: %s | Branch: %s | Architektur: %s\n' \
+        "$upstream_version" "$base_version" "$branch" "$arch"
 }
 
-rename_and_report() {
-    local version arch source target current
-    source="$(find "$repo/build" -maxdepth 1 -type f -name 'cherrytree-*-Linux.deb' | sort | tail -n 1)"
-    [[ -n "$source" ]] || { echo "Kein CPack-Paket unter build/ gefunden" >&2; exit 1; }
-    version="$(dpkg-deb -f "$source" Version)"
-    arch="$(dpkg-deb -f "$source" Architecture)"
-    target="$repo/build/cherrytree_${version}_${arch}.deb"
-    mv -f -- "$source" "$target"
-    if [[ -f "${source}.sha256" ]]; then rm -f -- "${source}.sha256"; fi
-    ( cd "$repo/build" && sha256sum "$(basename "$target")" > "$(basename "$target").sha256" )
-    printf 'Paket erstellt: %s\nPaketversion: %s\n' "$target" "$version"
-    current="$(dpkg-query -W -f='${Version}' cherrytree 2>/dev/null || true)"
-    if [[ -n "$current" ]]; then
-        printf 'Installierte Version: %s\n' "$current"
-        if dpkg --compare-versions "$version" lt "$current"; then
-            echo 'ACHTUNG: Das neue Paket wäre ein Downgrade.' >&2
-        fi
+choose_revision() {
+    installed_version="$(dpkg-query -W -f='${Version}' cherrytree 2>/dev/null || true)"
+    # Eine ältere Quellversion niemals durch einen hohen lokalen Zähler "neuer" machen.
+    local installed_base="${installed_version%%+ctproj*}"
+    if [[ -n "$installed_version" ]] && dpkg --compare-versions "$base_version" lt "$installed_base"; then
+        die "Installiert ist $installed_version, Quellstand nur $base_version (Downgrade). Bitte Git-Stand prüfen."
     fi
-    printf '\nNächster Schritt (zuerst simulieren):\n  sudo apt -s install "%s"\n' "$target"
+
+    local n=1
+    while (( n <= 9999 )); do
+        package_version="${base_version}+ctproj${n}"
+        package_file="$repo/build/cherrytree_${package_version}_${arch}.deb"
+        if [[ ! -e "$package_file" ]] && \
+           { [[ -z "$installed_version" ]] || dpkg --compare-versions "$package_version" gt "$installed_version"; }; then
+            local_revision="$n"
+            return
+        fi
+        (( n += 1 ))
+    done
+    die 'Keine freie lokale Paketrevision bis ctproj9999 gefunden.'
+}
+
+build_package() {
+    printf '\n[1/3] CherryTree bauen ...\n'
+    ( cd "$repo" && ./build.sh rel notest )
+    [[ -x "$repo/build/cherrytree" ]] || die 'Build lieferte kein build/cherrytree.'
+    "$repo/build/cherrytree" --version 2>&1 | grep -Fq "CherryTree $upstream_version" \
+        || die "Gebautes Programm meldet nicht CherryTree $upstream_version."
+    "$repo/build/cherrytree" project --help >/dev/null 2>&1 \
+        || die 'Gebautes Programm kennt die lokale Projekt-CLI nicht.'
+
+    printf '\n[2/3] Paket %s erzeugen ...\n' "$package_version"
+    ( cd "$repo/build" && cpack -G DEB \
+        -D "CPACK_DEBIAN_PACKAGE_RELEASE=${debian_revision}+ctproj${local_revision}" \
+        -D "CPACK_PACKAGE_FILE_NAME=cherrytree_${package_version}_${arch}" )
+
+    [[ -f "$package_file" ]] || die "Paketdatei fehlt: $package_file"
+    local actual_version actual_arch actual_name
+    actual_version="$(dpkg-deb -f "$package_file" Version)"
+    actual_arch="$(dpkg-deb -f "$package_file" Architecture)"
+    actual_name="$(dpkg-deb -f "$package_file" Package)"
+    [[ "$actual_name" == 'cherrytree' && "$actual_version" == "$package_version" && "$actual_arch" == "$arch" ]] \
+        || die "Paketdaten unerwartet: $actual_name $actual_version $actual_arch (erwartet cherrytree $package_version $arch)."
+
+    printf '\n[3/3] Stabile Installationsdatei bereitstellen ...\n'
+    local stable="$repo/build/cherrytree-local.deb"
+    cp -f -- "$package_file" "$stable"
+    ( cd "$repo/build" && \
+        sha256sum "$(basename "$package_file")" > "$(basename "$package_file").sha256" && \
+        sha256sum cherrytree-local.deb > cherrytree-local.deb.sha256 )
+
+    printf '\nFERTIG: %s\n' "$package_version"
+    printf 'Paket: %s\n' "$package_file"
+    printf 'Fester Paketpfad: %s\n' "$stable"
+    [[ -z "$installed_version" ]] || printf 'Bisher installiert: %s\n' "$installed_version"
+    cat <<'NEXT'
+
+NÄCHSTE SCHRITTE (auch in README.project-cli.md):
+  1. Den Projekt-Regressionstest ausführen (Anleitung in README).
+  2. CherryTree komplett beenden und CTB/Config sichern.
+  3. Installation simulieren:
+       sudo apt -s install ./build/cherrytree-local.deb
+  4. Wenn die Simulation in Ordnung ist, installieren:
+       sudo apt install ./build/cherrytree-local.deb
+  5. Kontrolle:
+       cherrytree --version
+       cherrytree project --help
+
+Falls das Paket auf 'hold' steht: in README den Hinweis zu apt-mark lesen.
+NEXT
 }
 
 main() {
-    if [[ ${1:-} == "-h" || ${1:-} == "--help" ]]; then usage; return; fi
-    [[ $# -le 1 ]] || { usage >&2; exit 2; }
-    revision="${1:-2+ctproj1}"
-    [[ "$revision" =~ ^[0-9]+\+[A-Za-z0-9.+~]+$ ]] || {
-        echo 'Ungültige Debian-Revision. Beispiel: 2+ctproj1' >&2; exit 2;
-    }
-    repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    [[ -f "$repo/build.sh" && -f "$repo/CMakeLists.txt" ]] || {
-        echo 'Dieses Skript muss im CherryTree-Quellrepository liegen (scripts/).' >&2; exit 2;
-    }
+    if [[ $# -eq 1 && ( "$1" == '-h' || "$1" == '--help' ) ]]; then
+        usage
+        return
+    fi
+    [[ $# -eq 0 ]] || { usage >&2; exit 2; }
     require_tools
+    check_source
+    choose_revision
     build_package
-    rename_and_report
 }
 
 main "$@"
