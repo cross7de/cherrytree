@@ -17,3 +17,7 @@ build_output*.txt
 Screenshot_*.png
 .claude
 cmake_test_discovery_*.json
+
+# Python bytecode cache
+__pycache__/
+*.pyc
