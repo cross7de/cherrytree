@@ -20,8 +20,8 @@ Das Skript:
 Kein manuelles Eintragen von Versions- oder Revisionsnummern nötig.
 Es installiert nichts und aktualisiert auch nicht selbst den Git-Branch.
 
-Beim nächsten CherryTree-Release: ZUERST README.project-cli.md lesen,
-Abschnitt "CherryTree aktualisieren – hier anfangen".
+Beim nächsten CherryTree-Release: zuerst die persönliche
+Betriebsdokumentation lesen (lokaler Einstiegspunkt: info.md).
 HELP
 }
 
@@ -58,7 +58,7 @@ check_source() {
         die "Tag v${upstream_version} fehlt. Bitte zuerst 'git fetch upstream --tags' ausführen."
     fi
     git -C "$repo" merge-base --is-ancestor "v${upstream_version}" HEAD \
-        || die "Branch enthält v${upstream_version} nicht. Bitte zuerst laut README auf das Release umstellen."
+        || die "Branch enthält v${upstream_version} nicht. Bitte zuerst gemäß Betriebsdokumentation auf das Release umstellen."
 
     if [[ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]]; then
         printf 'HINWEIS: Nicht committete Änderungen werden mitgebaut.\n' >&2
@@ -124,8 +124,8 @@ build_package() {
     [[ -z "$installed_version" ]] || printf 'Bisher installiert: %s\n' "$installed_version"
     cat <<'NEXT'
 
-NÄCHSTE SCHRITTE (auch in README.project-cli.md):
-  1. Den Projekt-Regressionstest ausführen (Anleitung in README).
+NÄCHSTE SCHRITTE (Betriebsdokumentation, Einstieg: info.md):
+  1. Den Projekt-Regressionstest gemäß Betriebsdokumentation ausführen.
   2. CherryTree komplett beenden und CTB/Config sichern.
   3. Installation simulieren:
        sudo apt -s install ./build/cherrytree-local.deb
@@ -135,7 +135,7 @@ NÄCHSTE SCHRITTE (auch in README.project-cli.md):
        cherrytree --version
        cherrytree project --help
 
-Falls das Paket auf 'hold' steht: in README den Hinweis zu apt-mark lesen.
+Falls das Paket auf 'hold' steht: Hinweise zu apt-mark in der Betriebsdokumentation beachten.
 NEXT
 }
 
